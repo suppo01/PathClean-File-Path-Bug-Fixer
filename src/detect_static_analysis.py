@@ -1,5 +1,6 @@
 # ------ Import Block -------
 import ast
+import ntpath
 import os
 import re
 from pathlib import Path
@@ -24,12 +25,14 @@ def extract_paths_from_code_line(line: str) -> list[str]:
     path_pattern_raw_string_drive_letter = r"r?[\"']([A-Za-z]:[\/\\][\w\-.\\\/]+)[\"']"
     path_pattern_sub_folder = r"[\"']((?:\.\.?\/)*[\w\-.\/\\]+)[\"']"
     path_pattern__raw_string_sub_folder = r"r?[\"']((?:\.\.?\/)*[\w\-.\/\\]+)[\"']"
+    basic_path_pattern = r'r?["\']([^"\']+)["\']'
 
     for pattern in (
         path_pattern_drive_letter,
         path_pattern_raw_string_drive_letter,
         path_pattern_sub_folder,
         path_pattern__raw_string_sub_folder,
+        basic_path_pattern
     ):
         matches.extend(re.findall(pattern, line))
 
@@ -296,7 +299,7 @@ def check_with_z3(code: str) -> list[str]:
 
 def check_path_concatenation(code: str) -> list[str]:
     """Quick regex-based check for path concatenation patterns - path-related only."""
-    errors = []
+    invalid_path_errors_Z3 = []
 
     lines = code.split("\n")
     for lineno, line in enumerate(lines, 1):
@@ -317,17 +320,17 @@ def check_path_concatenation(code: str) -> list[str]:
                     "\\\\",
                 ]
             ):
-                errors.append(f"Line {lineno}: input() with path concatenation")
+                invalid_path_errors_Z3.append(f"Line {lineno}: input() with path concatenation")
 
         # Check for f-strings building paths with variables
         if ('f"' in line or "f'" in line) and "{" in line and any(x in line for x in ["\\\\", "os.path", ":\\\\", ":///"]):
-                errors.append(f"Line {lineno}: f-string builds path with variable")
+                invalid_path_errors_Z3.append(f"Line {lineno}: f-string builds path with variable")
 
         # Check for os.path.join with user input
         if "os.path.join" in line and any(x in line for x in ["input(", "argv"]):
-            errors.append(f"Line {lineno}: os.path.join with user input")
+            invalid_path_errors_Z3.append(f"Line {lineno}: os.path.join with user input")
 
-    return errors
+    return invalid_path_errors_Z3
 
 
 class DynamicPathAnalyzer(ast.NodeVisitor):
@@ -452,7 +455,12 @@ class DynamicPathAnalyzer(ast.NodeVisitor):
         """Run the shared filesystem path checks and retain any diagnostics."""
         analyzer = FileSystem_Analyzer()
         analyzer._check(path, lineno)
-        self.errors.extend(analyzer.errors)
+        self.errors.extend(analyzer.illegal_character_errors)
+        self.errors.extend(analyzer.reserved_device_errors)
+        self.errors.extend(analyzer.unc_path_errors)
+        self.errors.extend(analyzer.file_does_not_exist_errors)
+        self.errors.extend(analyzer.mixed_slash_errors)
+        self.errors.extend(analyzer.missing_drive_letter_errors)
 
 
 def check_dynamic_path(code: str) -> list[str]:
@@ -483,8 +491,15 @@ class FileSystem_Analyzer(ast.NodeVisitor):
 
     def __init__(self, root: Any = None):
         """Creates an instance of the class."""
-        self.root = root if root else os.getcwd()
-        self.errors = []
+        self.default_root = os.getcwd()
+        self.root = root if root else self.default_root
+        self.illegal_character_errors = []
+        self.reserved_device_errors = []
+        self.unc_path_errors = []
+        self.file_does_not_exist_errors = []
+        self.mixed_slash_errors = []
+        self.missing_drive_letter_errors = []
+
 
     def visit_Call(self, node) -> None:
         """Visits a node in the code passed in for ast."""
@@ -532,11 +547,11 @@ class FileSystem_Analyzer(ast.NodeVisitor):
         if folder.startswith("\\\\"):
             # This is used for path commands being checked as the fake line number being employed is 0
             if lineno == 0:
-                self.errors.append(
+                self.unc_path_errors.append(
                     f"UNC path '{raw}' cannot be used as a current directory in Windows CMD"
                 )
             else:
-                self.errors.append(
+                self.unc_path_errors.append(
                     f"Line {lineno}: UNC path '{raw}' cannot be used as a current directory in Windows CMD"
                 )
 
@@ -545,36 +560,35 @@ class FileSystem_Analyzer(ast.NodeVisitor):
         if any(c in illegal_chars for c in folder):
             # This is used for path commands being checked as the fake line number being employed is 0
             if lineno == 0:
-                self.errors.append(f"Path '{raw}' contains illegal Windows characters")
+                self.illegal_character_errors.append(f"Path '{raw}' contains illegal Windows characters")
             else:
-                self.errors.append(
+                self.illegal_character_errors.append(
                     f"Line {lineno}: Path '{raw}' contains illegal Windows characters"
                 )
+            print(self.illegal_character_errors)
 
         # Detects mixed slashes using a functionality of strings
         if "/" in folder and "\\" in folder:
             # This is used for path commands being checked as the fake line number being employed is 0
             if lineno == 0:
-                self.errors.append(f"Path '{raw}' mixes slash styles")
+                self.mixed_slash_errors.append(f"Path '{raw}' mixes slash styles")
             else:
-                self.errors.append(f"Line {lineno}: Path '{raw}' mixes slash styles")
+                self.mixed_slash_errors.append(f"Line {lineno}: Path '{raw}' mixes slash styles")
 
         # Detects missing drive letter using a string function
-        # For Python file analysis (lineno > 0), always require drive letters
+        # For Python file analysis (lineno > 0), looks for instances with a backslash when no root is provided
+        # as that can cause issues when the file is in a different drive.
         # For command line analysis (lineno == 0), allow relative paths if root is provided
-        if (
-            not folder.startswith("\\\\")
-            and ":" not in folder
-            and (lineno > 0 or (lineno == 0 and not self.root))
-            and not folder.startswith("/")
-        ):
-            # This is used for path commands being checked as the fake line number being employed is 0
-            if lineno == 0:
-                self.errors.append(f"Path '{raw}' is missing a drive letter")
-            else:
-                self.errors.append(
-                    f"Line {lineno}: Path '{raw}' is missing a drive letter"
-                )
+        drive, tail = ntpath.splitdrive(folder)
+        if self.root is self.default_root:
+            if not drive and not tail.startswith("\\\\") and tail.startswith(("/", "\\")):
+                # This is used for path commands being checked as the fake line number being employed is 0
+                if lineno == 0:
+                    self.missing_drive_letter_errors.append(f"Path '{raw}' is missing a drive letter")
+                else:
+                    self.missing_drive_letter_errors.append(
+                        f"Line {lineno}: Path '{raw}' is missing a drive letter"
+                    )
 
         # Detects reserved names using a dictionary containing all reserved device names
         reserved = {
@@ -591,11 +605,11 @@ class FileSystem_Analyzer(ast.NodeVisitor):
         if base_name in reserved:
             # This is used for path commands being checked as the fake line number being employed is 0
             if lineno == 0:
-                self.errors.append(
+                self.reserved_name_errors.append(
                     f"Path '{raw}' uses reserved Windows device name '{base_name}'"
                 )
             else:
-                self.errors.append(
+                self.reserved_device_errors.append(
                     f"Line {lineno}: Path '{raw}' uses reserved Windows device name '{base_name}'"
                 )
 
@@ -606,9 +620,9 @@ class FileSystem_Analyzer(ast.NodeVisitor):
         if not full.exists():
             # This is used for path commands being checked as the fake line number being employed is 0
             if lineno == 0:
-                self.errors.append(f"Folder does not exist -> {full}")
+                self.file_does_not_exist_errors.append(f"Folder does not exist -> {full}")
             else:
-                self.errors.append(f"Line {lineno}: Folder does not exist -> {full}")
+                self.file_does_not_exist_errors.append(f"Line {lineno}: Folder does not exist -> {full}")
 
 
 def extract_path_from_command(cmd: str) -> str:
@@ -632,7 +646,7 @@ def validate_windows_path(path: str, root: str = "") -> list[str]:
     # Calls FileSystem_Analyzer._check to check for any potential errors
     analyzer._check(path, lineno=0)
     # Returns the list of errors found
-    return analyzer.errors
+    return analyzer.illegal_character_errors, analyzer.reserved_device_errors, analyzer.unc_path_errors, analyzer.file_does_not_exist_errors, analyzer.mixed_slash_errors, analyzer.missing_drive_letter_errors
 
 
 def analyze_folder_access(input_path: str, root: str = "") -> list[str]:
@@ -672,19 +686,17 @@ def analyze_folder_access(input_path: str, root: str = "") -> list[str]:
         # Run symbolic/dynamic path analysis
         print("\nRunning symbolic path analysis...")
         dynamic_errors = analyze_dynamic_paths(code)
-        all_errors = analyzer.errors + dynamic_errors
 
         # Return all errors as a list
-        return all_errors
+        return analyzer.illegal_character_errors, analyzer.reserved_device_errors, analyzer.unc_path_errors, analyzer.file_does_not_exist_errors, analyzer.mixed_slash_errors, analyzer.missing_drive_letter_errors, dynamic_errors
 
     # 2. Otherwise → treats input as a path command and focuses on validating the path
     # The path is extracted from the command input
     path = extract_path_from_command(user_input)
     # The path is validated using the validate_windows_path function and errors are collected in the errors variable
-    errors = validate_windows_path(path, root)
+    illegal_character_errors, reserved_device_errors, unc_path_errors, file_does_not_exist_errors, mixed_slash_errors, missing_drive_letter_errors = validate_windows_path(path, root)
 
     # Return the list of errors found in the path command
-    return errors
-
+    return illegal_character_errors, reserved_device_errors, unc_path_errors, file_does_not_exist_errors, mixed_slash_errors, missing_drive_letter_errors
 
 # ----------------------------
