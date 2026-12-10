@@ -605,7 +605,7 @@ class FileSystem_Analyzer(ast.NodeVisitor):
         if base_name in reserved:
             # This is used for path commands being checked as the fake line number being employed is 0
             if lineno == 0:
-                self.reserved_name_errors.append(
+                self.reserved_device_errors.append(
                     f"Path '{raw}' uses reserved Windows device name '{base_name}'"
                 )
             else:
@@ -639,7 +639,7 @@ def extract_path_from_command(cmd: str) -> str:
     return ""
 
 
-def validate_windows_path(path: str, root: str = "") -> list[str]:
+def validate_windows_path(path: str, root: str = "") -> tuple[list[str], list[str], list[str], list[str], list[str], list[str]]:
     """Validates a raw Windows path command."""
     # Creates an instance of the FileSystem_Analyzer class
     analyzer = FileSystem_Analyzer(root)
@@ -649,7 +649,7 @@ def validate_windows_path(path: str, root: str = "") -> list[str]:
     return analyzer.illegal_character_errors, analyzer.reserved_device_errors, analyzer.unc_path_errors, analyzer.file_does_not_exist_errors, analyzer.mixed_slash_errors, analyzer.missing_drive_letter_errors
 
 
-def analyze_folder_access(input_path: str, root: str = "") -> list[str]:
+def analyze_folder_access(input_path: str, root: str = "") -> tuple[list[str], list[str], list[str], list[str], list[str], list[str], list[str]]:
     """Runs static analysis on either Python code or a path command for possible Windows pathing errors."""
     # Assigns input_path to a function specific variable user_input
     user_input = input_path
